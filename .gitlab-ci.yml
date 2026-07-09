@@ -1,0 +1,283 @@
+# GitLab CI/CD Pipeline Configuration
+stages:
+  - validate
+  - build
+  - test
+  - security
+  - push
+  - deploy
+
+variables:
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: "/certs"
+  REGISTRY: registry.gitlab.com
+  REGISTRY_IMAGE: $REGISTRY/$CI_PROJECT_PATH
+  GIT_DEPTH: 0
+
+# ============================================================================
+# VALIDATE STAGE - Code Quality & Linting
+# ============================================================================
+
+validate:lint:
+  stage: validate
+  image: python:3.10-slim
+  script:
+    - pip install flake8 black isort pylint
+    - black --check .
+    - flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+    - isort --check-only .
+  allow_failure: true
+
+validate:yaml:
+  stage: validate
+  image: alpine:latest
+  script:
+    - apk add --no-cache yamllint
+    - yamllint k8s/ deploy/ docker-compose.yml
+  allow_failure: true
+
+# ============================================================================
+# BUILD STAGE - Build Docker Images
+# ============================================================================
+
+build:api:
+  stage: build
+  image: docker:latest
+  services:
+    - docker:dind
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - docker build -t $REGISTRY_IMAGE/api:$CI_COMMIT_SHA -t $REGISTRY_IMAGE/api:latest ./api
+    - docker push $REGISTRY_IMAGE/api:$CI_COMMIT_SHA
+    - docker push $REGISTRY_IMAGE/api:latest
+  only:
+    - main
+    - develop
+
+build:scraper:
+  stage: build
+  image: docker:latest
+  services:
+    - docker:dind
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - docker build -t $REGISTRY_IMAGE/scraper:$CI_COMMIT_SHA -t $REGISTRY_IMAGE/scraper:latest ./scraper
+    - docker push $REGISTRY_IMAGE/scraper:$CI_COMMIT_SHA
+    - docker push $REGISTRY_IMAGE/scraper:latest
+  only:
+    - main
+    - develop
+
+build:analytics:
+  stage: build
+  image: docker:latest
+  services:
+    - docker:dind
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - docker build -t $REGISTRY_IMAGE/analytics:$CI_COMMIT_SHA -t $REGISTRY_IMAGE/analytics:latest ./analytics
+    - docker push $REGISTRY_IMAGE/analytics:$CI_COMMIT_SHA
+    - docker push $REGISTRY_IMAGE/analytics:latest
+  only:
+    - main
+    - develop
+
+build:ui:
+  stage: build
+  image: docker:latest
+  services:
+    - docker:dind
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - docker build -t $REGISTRY_IMAGE/ui:$CI_COMMIT_SHA -t $REGISTRY_IMAGE/ui:latest ./ui
+    - docker push $REGISTRY_IMAGE/ui:$CI_COMMIT_SHA
+    - docker push $REGISTRY_IMAGE/ui:latest
+  only:
+    - main
+    - develop
+
+build:ai-engine:
+  stage: build
+  image: docker:latest
+  services:
+    - docker:dind
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - docker build -t $REGISTRY_IMAGE/ai-engine:$CI_COMMIT_SHA -t $REGISTRY_IMAGE/ai-engine:latest ./ai-engine
+    - docker push $REGISTRY_IMAGE/ai-engine:$CI_COMMIT_SHA
+    - docker push $REGISTRY_IMAGE/ai-engine:latest
+  only:
+    - main
+    - develop
+
+# ============================================================================
+# TEST STAGE - Unit & Integration Tests
+# ============================================================================
+
+test:api:
+  stage: test
+  image: $REGISTRY_IMAGE/api:$CI_COMMIT_SHA
+  script:
+    - pip install pytest pytest-cov pytest-asyncio httpx
+    - pytest api/tests --cov=api --cov-report=xml --cov-report=html
+  coverage: '/TOTAL.*\s+(\d+%)$'/
+  artifacts:
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+    paths:
+      - htmlcov/
+  allow_failure: false
+
+test:scraper:
+  stage: test
+  image: $REGISTRY_IMAGE/scraper:$CI_COMMIT_SHA
+  script:
+    - pip install pytest pytest-cov
+    - pytest scraper/tests --cov=scraper --cov-report=xml
+  allow_failure: true
+
+test:analytics:
+  stage: test
+  image: $REGISTRY_IMAGE/analytics:$CI_COMMIT_SHA
+  script:
+    - pip install pytest pytest-cov
+    - pytest analytics/tests --cov=analytics --cov-report=xml
+  allow_failure: true
+
+# ============================================================================
+# SECURITY STAGE - Vulnerability Scanning
+# ============================================================================
+
+security:container-scan:
+  stage: security
+  image: docker:latest
+  services:
+    - docker:dind
+  script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+    - docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy image $REGISTRY_IMAGE/api:$CI_COMMIT_SHA
+  allow_failure: true
+  only:
+    - main
+
+security:dependency-check:
+  stage: security
+  image: python:3.10-slim
+  script:
+    - pip install safety bandit
+    - safety check --json
+    - bandit -r . -f json -o bandit-report.json
+  artifacts:
+    paths:
+      - bandit-report.json
+  allow_failure: true
+
+security:sast:
+  stage: security
+  image: python:3.10-slim
+  script:
+    - pip install pylint
+    - pylint --exit-zero api/ scraper/ analytics/ > pylint-report.txt
+  artifacts:
+    paths:
+      - pylint-report.txt
+  allow_failure: true
+
+# ============================================================================
+# PUSH STAGE - Push Images to Registry
+# ============================================================================
+
+push:docker-hub:
+  stage: push
+  image: docker:latest
+  services:
+    - docker:dind
+  script:
+    - docker login -u $DOCKER_HUB_USER -p $DOCKER_HUB_PASSWORD
+    - docker pull $REGISTRY_IMAGE/api:$CI_COMMIT_SHA
+    - docker tag $REGISTRY_IMAGE/api:$CI_COMMIT_SHA docker.io/abidangit/esx-api:$CI_COMMIT_SHA
+    - docker tag $REGISTRY_IMAGE/api:$CI_COMMIT_SHA docker.io/abidangit/esx-api:latest
+    - docker push docker.io/abidangit/esx-api:$CI_COMMIT_SHA
+    - docker push docker.io/abidangit/esx-api:latest
+  only:
+    - main
+
+# ============================================================================
+# DEPLOY STAGE - Deployment to Environments
+# ============================================================================
+
+deploy:dev:
+  stage: deploy
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache curl git openssh-client
+    - eval $(ssh-agent -s)
+    - mkdir -p ~/.ssh
+    - chmod 700 ~/.ssh
+  script:
+    - echo "Deploying to development environment..."
+    - git clone --depth 1 https://github.com/abidangit/esx-platform.git /tmp/esx-dev
+    - cd /tmp/esx-dev
+    - "docker-compose -f docker-compose.yml pull"
+    - "docker-compose -f docker-compose.yml up -d"
+    - "docker-compose ps"
+  environment:
+    name: development
+    url: http://dev.esx-platform.local:8501
+  only:
+    - develop
+  when: manual
+
+deploy:staging:
+  stage: deploy
+  image: bitnami/kubectl:latest
+  script:
+    - kubectl config use-context staging
+    - kubectl set image deployment/api-deployment api=$REGISTRY_IMAGE/api:$CI_COMMIT_SHA -n esx-platform
+    - kubectl set image deployment/ui-deployment ui=$REGISTRY_IMAGE/ui:$CI_COMMIT_SHA -n esx-platform
+    - kubectl rollout status deployment/api-deployment -n esx-platform
+    - kubectl rollout status deployment/ui-deployment -n esx-platform
+  environment:
+    name: staging
+    url: https://staging.esx-platform.com
+    kubernetes:
+      namespace: esx-platform
+  only:
+    - main
+  when: manual
+
+deploy:production:
+  stage: deploy
+  image: bitnami/kubectl:latest
+  script:
+    - kubectl config use-context production
+    - kubectl set image deployment/api-deployment api=$REGISTRY_IMAGE/api:$CI_COMMIT_SHA -n esx-platform
+    - kubectl set image deployment/ui-deployment ui=$REGISTRY_IMAGE/ui:$CI_COMMIT_SHA -n esx-platform
+    - kubectl set image deployment/scraper-deployment scraper=$REGISTRY_IMAGE/scraper:$CI_COMMIT_SHA -n esx-platform
+    - kubectl set image deployment/analytics-deployment analytics=$REGISTRY_IMAGE/analytics:$CI_COMMIT_SHA -n esx-platform
+    - kubectl rollout status deployment/api-deployment -n esx-platform --timeout=5m
+    - kubectl rollout status deployment/ui-deployment -n esx-platform --timeout=5m
+  environment:
+    name: production
+    url: https://esx-platform.com
+    kubernetes:
+      namespace: esx-platform
+  only:
+    - main
+  when: manual
+
+deploy:rollback:
+  stage: deploy
+  image: bitnami/kubectl:latest
+  script:
+    - kubectl config use-context production
+    - kubectl rollout undo deployment/api-deployment -n esx-platform
+    - kubectl rollout undo deployment/ui-deployment -n esx-platform
+    - echo "Rollback completed"
+  environment:
+    name: production
+  only:
+    - main
+  when: manual

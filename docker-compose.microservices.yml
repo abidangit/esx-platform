@@ -1,0 +1,222 @@
+# Docker Compose for Separate Microservices (Production-like)
+version: '3.9'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:14-alpine
+    container_name: esx-postgres
+    environment:
+      POSTGRES_USER: ${DATABASE_USER:-esx_user}
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD:-esx_password}
+      POSTGRES_DB: ${DATABASE_NAME:-esx_db}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DATABASE_USER:-esx_user}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - esx-network
+    restart: unless-stopped
+
+  # Redis Cache
+  redis:
+    image: redis:7-alpine
+    container_name: esx-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - esx-network
+    restart: unless-stopped
+
+  # FastAPI Backend - Multiple Replicas
+  api-1:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: esx-api-1
+    environment:
+      DATABASE_URL: postgresql://${DATABASE_USER:-esx_user}:${DATABASE_PASSWORD:-esx_password}@postgres:5432/${DATABASE_NAME:-esx_db}
+      API_HOST: 0.0.0.0
+      API_PORT: 8000
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY}
+      REDIS_HOST: redis
+    ports:
+      - "8001:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - esx-network
+    restart: unless-stopped
+
+  api-2:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: esx-api-2
+    environment:
+      DATABASE_URL: postgresql://${DATABASE_USER:-esx_user}:${DATABASE_PASSWORD:-esx_password}@postgres:5432/${DATABASE_NAME:-esx_db}
+      API_HOST: 0.0.0.0
+      API_PORT: 8000
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY}
+      REDIS_HOST: redis
+    ports:
+      - "8002:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - esx-network
+    restart: unless-stopped
+
+  api-3:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    container_name: esx-api-3
+    environment:
+      DATABASE_URL: postgresql://${DATABASE_USER:-esx_user}:${DATABASE_PASSWORD:-esx_password}@postgres:5432/${DATABASE_NAME:-esx_db}
+      API_HOST: 0.0.0.0
+      API_PORT: 8000
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY}
+      REDIS_HOST: redis
+    ports:
+      - "8003:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - esx-network
+    restart: unless-stopped
+
+  # Scraper Service
+  scraper:
+    build:
+      context: .
+      dockerfile: Dockerfile.scraper
+    container_name: esx-scraper
+    environment:
+      DATABASE_URL: postgresql://${DATABASE_USER:-esx_user}:${DATABASE_PASSWORD:-esx_password}@postgres:5432/${DATABASE_NAME:-esx_db}
+      ESX_BASE_URL: ${ESX_BASE_URL}
+      SCRAPER_INTERVAL: ${SCRAPER_INTERVAL}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - esx-network
+    restart: unless-stopped
+
+  # Analytics Service
+  analytics:
+    build:
+      context: .
+      dockerfile: Dockerfile.analytics
+    container_name: esx-analytics
+    environment:
+      DATABASE_URL: postgresql://${DATABASE_USER:-esx_user}:${DATABASE_PASSWORD:-esx_password}@postgres:5432/${DATABASE_NAME:-esx_db}
+      REDIS_HOST: redis
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - esx-network
+    restart: unless-stopped
+
+  # AI Engine Service
+  ai-engine:
+    build:
+      context: .
+      dockerfile: Dockerfile.ai-engine
+    container_name: esx-ai-engine
+    environment:
+      DATABASE_URL: postgresql://${DATABASE_USER:-esx_user}:${DATABASE_PASSWORD:-esx_password}@postgres:5432/${DATABASE_NAME:-esx_db}
+      REDIS_HOST: redis
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - esx-network
+    restart: unless-stopped
+
+  # Streamlit UI - Multiple Replicas
+  ui-1:
+    build:
+      context: .
+      dockerfile: Dockerfile.ui
+    container_name: esx-ui-1
+    environment:
+      DATABASE_URL: postgresql://${DATABASE_USER:-esx_user}:${DATABASE_PASSWORD:-esx_password}@postgres:5432/${DATABASE_NAME:-esx_db}
+      API_URL: http://api-1:8000
+    ports:
+      - "8501:8501"
+    depends_on:
+      - postgres
+      - api-1
+    networks:
+      - esx-network
+    restart: unless-stopped
+
+  ui-2:
+    build:
+      context: .
+      dockerfile: Dockerfile.ui
+    container_name: esx-ui-2
+    environment:
+      DATABASE_URL: postgresql://${DATABASE_USER:-esx_user}:${DATABASE_PASSWORD:-esx_password}@postgres:5432/${DATABASE_NAME:-esx_db}
+      API_URL: http://api-2:8000
+    ports:
+      - "8502:8501"
+    depends_on:
+      - postgres
+      - api-2
+    networks:
+      - esx-network
+    restart: unless-stopped
+
+  # Load Balancer (Nginx)
+  load-balancer:
+    image: nginx:alpine
+    container_name: esx-lb
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/nginx-lb.conf:/etc/nginx/nginx.conf
+      - ./certs:/etc/nginx/certs
+    depends_on:
+      - api-1
+      - api-2
+      - api-3
+      - ui-1
+      - ui-2
+    networks:
+      - esx-network
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+
+networks:
+  esx-network:
+    driver: bridge
